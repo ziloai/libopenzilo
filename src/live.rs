@@ -99,6 +99,43 @@ pub fn parse_live_data(body: Vec<u8>, channels: u8) -> Result<LiveData> {
     })
 }
 #[uniffi::export]
+pub fn parse_live_data_batch(body: Vec<u8>, channels: u8) -> Result<Vec<LiveData>> {
+    if body.len() < 17 {
+        return Err(invalid("Truncated live DATA_BATCH"));
+    }
+    let mut r = Reader::new(&body);
+    let id = r.u32()?;
+    let first_seq = r.u32()?;
+    let mut running_off = r.u32()?;
+    let frame_count = r.u8()? as usize;
+    let reserved = r.u8()?;
+    if id == 0 || !(1..=4).contains(&frame_count) || reserved != 0 {
+        return Err(invalid("Invalid live DATA_BATCH header"));
+    }
+    let mut frames = Vec::with_capacity(frame_count);
+    for i in 0..frame_count {
+        let n = r.u16()? as usize;
+        if !(1..=MAX_LIVE_PACKET_BYTES as usize).contains(&n) {
+            return Err(invalid("Invalid live DATA_BATCH frame length"));
+        }
+        let data = r.bytes(n)?.to_vec();
+        validate_opus(&data, channels as u16)?;
+        frames.push(LiveData {
+            session_id: id,
+            sequence: first_seq
+                .checked_add(i as u32)
+                .ok_or_else(|| invalid("Live DATA_BATCH sequence overflow"))?,
+            byte_offset: running_off,
+            data,
+        });
+        running_off = running_off
+            .checked_add(n as u32)
+            .ok_or_else(|| invalid("Live DATA_BATCH offset overflow"))?;
+    }
+    r.end()?;
+    Ok(frames)
+}
+#[uniffi::export]
 pub fn parse_live_end(body: Vec<u8>) -> Result<LiveEnd> {
     if body.len() != 22 {
         return Err(invalid("Invalid live END length"));
@@ -149,6 +186,40 @@ impl LiveValidator {
             .accept(packet, false)
             .map(|(_, event)| event)
     }
+    pub fn accept_batch(&self, packet: Packet) -> Result<Vec<LiveEvent>> {
+        if packet.command != 0x520 {
+            return Ok(vec![self.accept(packet)?]);
+        }
+        let mut state = self.state.lock().unwrap();
+        if state.ended || state.failed {
+            return Err(invalid("Live stream is already closed"));
+        }
+        let channels = match state.start.as_ref() {
+            Some(start) => start.channels,
+            None => {
+                state.failed = true;
+                return Err(invalid("Live recording did not begin with START"));
+            }
+        };
+        let frames = match parse_live_data_batch(packet.body, channels) {
+            Ok(frames) => frames,
+            Err(err) => {
+                state.failed = true;
+                return Err(err);
+            }
+        };
+        let mut events = Vec::with_capacity(frames.len());
+        for frame in frames {
+            match validate_data(&mut state, frame, false) {
+                Ok((_, event)) => events.push(event),
+                Err(err) => {
+                    state.failed = true;
+                    return Err(err);
+                }
+            }
+        }
+        Ok(events)
+    }
 }
 
 /// Allows reported loss for playback; a successful END does not imply completeness.
@@ -165,6 +236,43 @@ impl LivePreviewValidator {
 
     /// Emits a Gap, if any, immediately before the DATA or END that revealed it.
     pub fn accept(&self, packet: Packet) -> Result<Vec<LivePreviewEvent>> {
+        if packet.command == 0x520 {
+            let mut state = self.state.lock().unwrap();
+            if state.ended || state.failed {
+                return Err(invalid("Live stream is already closed"));
+            }
+            let channels = match state.start.as_ref() {
+                Some(start) => start.channels,
+                None => {
+                    state.failed = true;
+                    return Err(invalid("Live recording did not begin with START"));
+                }
+            };
+            let frames = match parse_live_data_batch(packet.body, channels) {
+                Ok(frames) => frames,
+                Err(err) => {
+                    state.failed = true;
+                    return Err(err);
+                }
+            };
+            let mut events = Vec::with_capacity(frames.len() + 1);
+            for frame in frames {
+                let (gap, event) = match validate_data(&mut state, frame, true) {
+                    Ok(v) => v,
+                    Err(err) => {
+                        state.failed = true;
+                        return Err(err);
+                    }
+                };
+                if let Some(value) = gap {
+                    events.push(LivePreviewEvent::Gap { value });
+                }
+                if let LiveEvent::Data { value } = event {
+                    events.push(LivePreviewEvent::Data { value });
+                }
+            }
+            return Ok(events);
+        }
         let (gap, event) = self.state.lock().unwrap().accept(packet, true)?;
         let event = match event {
             LiveEvent::Start { value } => LivePreviewEvent::Start { value },
@@ -207,6 +315,39 @@ fn consistent_gap(frames: u32, bytes: u32) -> bool {
     (frames..=frames * MAX_LIVE_PACKET_BYTES).contains(&bytes)
 }
 
+fn validate_data(
+    s: &mut State,
+    v: LiveData,
+    preview: bool,
+) -> Result<(Option<LiveGap>, LiveEvent)> {
+    let start = s
+        .start
+        .as_ref()
+        .ok_or_else(|| invalid("Live recording did not begin with START"))?;
+    if v.session_id != start.session_id || v.sequence < s.sequence || v.byte_offset < s.byte_offset
+    {
+        return Err(invalid(
+            "Live recording session, sequence or offset mismatch",
+        ));
+    }
+    if v.sequence >= MAX_LIVE_FRAMES {
+        return Err(invalid("Live recording exceeds firmware's 60-second limit"));
+    }
+    let frames = v.sequence - s.sequence;
+    let bytes = v.byte_offset - s.byte_offset;
+    if (!preview && frames != 0) || !consistent_gap(frames, bytes) {
+        return Err(invalid(
+            "Live recording session, sequence or offset mismatch",
+        ));
+    }
+    let gap = s.gap(v.session_id, frames, bytes);
+    s.missing_frames += frames;
+    s.sequence = v.sequence + 1;
+    s.byte_offset = v.byte_offset + v.data.len() as u32;
+    s.received_bytes += v.data.len() as u32;
+    Ok((gap, LiveEvent::Data { value: v }))
+}
+
 fn validate(s: &mut State, p: Packet, preview: bool) -> Result<(Option<LiveGap>, LiveEvent)> {
     match p.command {
         0x50f => {
@@ -223,30 +364,7 @@ fn validate(s: &mut State, p: Packet, preview: bool) -> Result<(Option<LiveGap>,
                 .as_ref()
                 .ok_or_else(|| invalid("Live recording did not begin with START"))?;
             let v = parse_live_data(p.body, start.channels)?;
-            if v.session_id != start.session_id
-                || v.sequence < s.sequence
-                || v.byte_offset < s.byte_offset
-            {
-                return Err(invalid(
-                    "Live recording session, sequence or offset mismatch",
-                ));
-            }
-            if v.sequence >= MAX_LIVE_FRAMES {
-                return Err(invalid("Live recording exceeds firmware's 60-second limit"));
-            }
-            let frames = v.sequence - s.sequence;
-            let bytes = v.byte_offset - s.byte_offset;
-            if (!preview && frames != 0) || !consistent_gap(frames, bytes) {
-                return Err(invalid(
-                    "Live recording session, sequence or offset mismatch",
-                ));
-            }
-            let gap = s.gap(v.session_id, frames, bytes);
-            s.missing_frames += frames;
-            s.sequence = v.sequence + 1;
-            s.byte_offset = v.byte_offset + v.data.len() as u32;
-            s.received_bytes += v.data.len() as u32;
-            Ok((gap, LiveEvent::Data { value: v }))
+            validate_data(s, v, preview)
         }
         0x511 => {
             let start = s
@@ -303,10 +421,33 @@ pub fn parse_recording_config(body: Vec<u8>) -> Result<RecordingConfig> {
         max_duration_ms: r.u16()?,
     };
     recording_config_body(c.clone())?;
-    if r.bytes(18)?
-        != [
-            0x3e, 0x80, 0, 20, 3, 1, 1, 1, 0, 0, 0, 0x0b, 0xb9, 16, 0, 100, 8, 0,
-        ]
+    let profile = r.bytes(18)?;
+    let sample_rate = u16::from_be_bytes([profile[0], profile[1]]);
+    let frame_ms = u16::from_be_bytes([profile[2], profile[3]]);
+    let codec = profile[4];
+    let complexity = profile[5];
+    let vbr = profile[6];
+    let vbr_constraint = profile[7];
+    let dtx = profile[8];
+    let fec = profile[9];
+    let loss = profile[10];
+    let signal = u16::from_be_bytes([profile[11], profile[12]]);
+    let bit_depth = profile[13];
+    let max_pkt = u16::from_be_bytes([profile[14], profile[15]]);
+    let app = u16::from_be_bytes([profile[16], profile[17]]);
+    if sample_rate != 16000
+        || frame_ms != 20
+        || codec != 3
+        || complexity > 10
+        || vbr > 1
+        || vbr_constraint > 1
+        || dtx > 1
+        || fec > 1
+        || loss > 100
+        || !matches!(signal, 3000..=3002)
+        || bit_depth != 16
+        || max_pkt != 100
+        || app != 2048
     {
         return Err(invalid("Unsupported fixed Opus profile"));
     }
