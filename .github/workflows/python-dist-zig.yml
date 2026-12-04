@@ -1,0 +1,86 @@
+name: Experimental Zig Python wheels
+
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/python-dist-zig.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: zig-wheels-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  cross-wheels:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            platform: linux-x64
+          - target: aarch64-unknown-linux-gnu
+            platform: linux-arm64
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: '3.10'
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - name: Install build tools
+        run: |
+          python -m pip install 'maturin==1.9.6' 'ziglang==0.14.1'
+          rustc --version
+          maturin --version
+          python -m ziglang version
+      - name: Build wheel without a manylinux container
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          time maturin build --release --locked --zig --target "$TARGET" --compatibility manylinux2014 --out dist
+      - name: Inspect wheel
+        run: |
+          ls -lh dist
+          sha256sum dist/*.whl
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: experimental-zig-${{ matrix.platform }}
+          path: dist/*.whl
+          if-no-files-found: error
+          retention-days: 7
+
+  native-smoke:
+    needs: cross-wheels
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            platform: linux-x64
+          - os: ubuntu-24.04-arm
+            platform: linux-arm64
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: '3.10'
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: experimental-zig-${{ matrix.platform }}
+          path: dist
+      - name: Install cross-compiled wheel
+        run: python -m pip install --no-index dist/*.whl
+      - name: Run native smoke test
+        run: python tools/smoke_core.py
