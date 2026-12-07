@@ -5,7 +5,6 @@ use crate::{
 };
 use std::sync::Mutex;
 
-const MAX_LIVE_FRAMES: u32 = 3000;
 const MAX_LIVE_PACKET_BYTES: u32 = 100;
 
 #[derive(Clone, Debug, uniffi::Record)]
@@ -312,7 +311,9 @@ impl State {
 }
 
 fn consistent_gap(frames: u32, bytes: u32) -> bool {
-    (frames..=frames * MAX_LIVE_PACKET_BYTES).contains(&bytes)
+    let min = u64::from(frames);
+    let max = u64::from(frames) * u64::from(MAX_LIVE_PACKET_BYTES);
+    (min..=max).contains(&u64::from(bytes))
 }
 
 fn validate_data(
@@ -330,9 +331,6 @@ fn validate_data(
             "Live recording session, sequence or offset mismatch",
         ));
     }
-    if v.sequence >= MAX_LIVE_FRAMES {
-        return Err(invalid("Live recording exceeds firmware's 60-second limit"));
-    }
     let frames = v.sequence - s.sequence;
     let bytes = v.byte_offset - s.byte_offset;
     if (!preview && frames != 0) || !consistent_gap(frames, bytes) {
@@ -340,11 +338,27 @@ fn validate_data(
             "Live recording session, sequence or offset mismatch",
         ));
     }
+    let next_missing_frames = s
+        .missing_frames
+        .checked_add(frames)
+        .ok_or_else(|| invalid("Live recording frame counter overflow"))?;
+    let next_sequence = v
+        .sequence
+        .checked_add(1)
+        .ok_or_else(|| invalid("Live recording sequence overflow"))?;
+    let next_byte_offset = v
+        .byte_offset
+        .checked_add(v.data.len() as u32)
+        .ok_or_else(|| invalid("Live recording byte offset overflow"))?;
+    let next_received_bytes = s
+        .received_bytes
+        .checked_add(v.data.len() as u32)
+        .ok_or_else(|| invalid("Live recording byte count overflow"))?;
     let gap = s.gap(v.session_id, frames, bytes);
-    s.missing_frames += frames;
-    s.sequence = v.sequence + 1;
-    s.byte_offset = v.byte_offset + v.data.len() as u32;
-    s.received_bytes += v.data.len() as u32;
+    s.missing_frames = next_missing_frames;
+    s.sequence = next_sequence;
+    s.byte_offset = next_byte_offset;
+    s.received_bytes = next_received_bytes;
     Ok((gap, LiveEvent::Data { value: v }))
 }
 
@@ -389,7 +403,7 @@ fn validate(s: &mut State, p: Packet, preview: bool) -> Result<(Option<LiveGap>,
                 .ok_or_else(invalid_end)?;
             if v.sent_bytes != s.received_bytes
                 || (!preview && frames != 0)
-                || frames > MAX_LIVE_FRAMES - s.sequence
+                || s.sequence.checked_add(frames).is_none()
                 || !consistent_gap(frames, bytes)
             {
                 return Err(invalid_end());

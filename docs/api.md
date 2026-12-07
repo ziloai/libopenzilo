@@ -19,7 +19,7 @@
 | Legacy Speex | `decode_speex_pcm` (Ogg, length-prefixed or raw packets), `decode_ogg_speex_pcm`, `RingSpeexDecoder`, `parse_packetized_speex_stream`, `split_raw_speex_packets`, `speex_packet_size`, `normalize_decoded_speex_pcm`, `is_wav`, `is_ogg_speex` |
 | Device events | `parse_audio_record_result` (050A saved file index), `parse_device_event`, `sensor_gesture_name` |
 | Distance | `DistanceTracker`, observations, quality and expiry states |
-| Firmware | `inspect_firmware_bundle`, `OtaTransfer`, running identity/version verification |
+| Firmware | `inspect_firmware_bundle` (defaults to built-in official key), `default_firmware_public_keys`, `OtaTransfer`, running identity/version verification |
 | Timing | `DeadlineBudget`; caller-provided monotonic milliseconds |
 | Transport rules | `ble_transport_spec` (NUS UUIDs, write chunk limits), `is_compatible_ring_name`, `normalize_ble_address`, `ble_address_matches`; hosts still own scanning and writing |
 | Shared semantics | `device_error_message`, `local_device_key`, `boards_match`, `firmware_bundle_manifest_json` |

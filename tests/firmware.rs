@@ -65,31 +65,35 @@ fn packet(command: u16, body: Vec<u8>) -> Packet {
 fn signed_bundle_wrong_key_tamper_and_zip_limits() {
     let (b, key) = bundle("production");
     assert_eq!(
-        inspect_firmware_bundle(b.clone(), key.clone())
+        inspect_firmware_bundle(b.clone(), Some(key.clone()))
             .unwrap()
             .payload
             .len(),
         37
     );
+    // Built-in official public key(s) must be valid P-256 PEM keys and reject synthetic keys.
+    let defaults = default_firmware_public_keys();
+    assert!(!defaults.is_empty());
+    assert!(inspect_firmware_bundle(b.clone(), None).is_err());
     let wrong = SigningKey::from_bytes((&[2u8; 32]).into())
         .unwrap()
         .verifying_key()
         .to_public_key_pem(Default::default())
         .unwrap();
-    assert!(inspect_firmware_bundle(b.clone(), wrong).is_err());
+    assert!(inspect_firmware_bundle(b.clone(), Some(wrong)).is_err());
     let mut bad = b.clone();
     let at = bad.windows(5).position(|w| w == b"FAKE!").unwrap();
     bad[at] ^= 1;
-    assert!(inspect_firmware_bundle(bad, key.clone()).is_err());
-    assert!(inspect_firmware_bundle(vec![0; 1024 * 1024], key.clone()).is_err());
-    assert!(inspect_firmware_bundle(b[..40].to_vec(), key).is_err());
+    assert!(inspect_firmware_bundle(bad, Some(key.clone())).is_err());
+    assert!(inspect_firmware_bundle(vec![0; 1024 * 1024], Some(key.clone())).is_err());
+    assert!(inspect_firmware_bundle(b[..40].to_vec(), Some(key)).is_err());
 }
 #[test]
 fn ota_requires_transfer_reboot_identity_and_exact_version() {
     let (b, key) = bundle("production");
     let t = OtaTransfer::new(
         b,
-        key,
+        Some(key),
         info("V2.001.0002.0001"),
         "fixture/board".into(),
         false,
@@ -117,7 +121,7 @@ fn ota_compatibility_and_test_opt_in() {
     let (b, key) = bundle("test");
     assert!(OtaTransfer::new(
         b.clone(),
-        key.clone(),
+        Some(key.clone()),
         info("V2.001.0002.0001"),
         "fixture/board".into(),
         false
@@ -125,7 +129,7 @@ fn ota_compatibility_and_test_opt_in() {
     .is_err());
     assert!(OtaTransfer::new(
         b.clone(),
-        key.clone(),
+        Some(key.clone()),
         info("V2.001.0002.0001"),
         "wrong/board".into(),
         true
@@ -133,7 +137,7 @@ fn ota_compatibility_and_test_opt_in() {
     .is_err());
     assert!(OtaTransfer::new(
         b,
-        key,
+        Some(key),
         info("V2.001.0002.0001"),
         "fixture/board".into(),
         true

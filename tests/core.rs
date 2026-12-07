@@ -303,16 +303,16 @@ fn live_preview_rejects_bad_data_and_closes() {
     let before_start = LivePreviewValidator::new();
     assert!(before_start.accept(live_data(1, 0, 0, &[0x7c])).is_err());
     for (session, sequence, bytes, toc) in [
-        (1, 1, 1, 0x7c),       // duplicate
-        (1, 0, 3, 0x7c),       // backward sequence
-        (1, 3, 1, 0x7c),       // backward offset
-        (2, 3, 3, 0x7c),       // wrong session
-        (1, 2, 3, 0x7c),       // offset-only jump
-        (1, 3, 2, 0x7c),       // sequence-only jump
-        (1, 4, 3, 0x7c),       // too few missing bytes
-        (1, 3, 103, 0x7c),     // too many missing bytes
-        (1, 3000, 3000, 0x7c), // duration limit
-        (1, 2, 2, 0x78),       // wrong Opus channels
+        (1, 1, 1, 0x7c),               // duplicate
+        (1, 0, 3, 0x7c),               // backward sequence
+        (1, 3, 1, 0x7c),               // backward offset
+        (2, 3, 3, 0x7c),               // wrong session
+        (1, 2, 3, 0x7c),               // offset-only jump
+        (1, 3, 2, 0x7c),               // sequence-only jump
+        (1, 4, 3, 0x7c),               // too few missing bytes
+        (1, 3, 103, 0x7c),             // too many missing bytes
+        (1, u32::MAX, u32::MAX, 0x7c), // sequence overflow
+        (1, 2, 2, 0x78),               // wrong Opus channels
     ] {
         let v = LivePreviewValidator::new();
         v.accept(live_start()).unwrap();
@@ -326,6 +326,21 @@ fn live_preview_rejects_bad_data_and_closes() {
 }
 
 #[test]
+fn live_validators_allow_unlimited_duration_beyond_60_seconds() {
+    let strict = LiveValidator::new();
+    strict.accept(live_start()).unwrap();
+    for seq in 0..3005u32 {
+        strict.accept(live_data(1, seq, seq, &[0x7c])).unwrap();
+    }
+    strict.accept(live_end(0, 1, 3005, 3005, 0)).unwrap();
+
+    let preview = LivePreviewValidator::new();
+    preview.accept(live_start()).unwrap();
+    preview.accept(live_data(1, 3005, 3005, &[0x7c])).unwrap();
+    preview.accept(live_end(0, 1, 3010, 1, 3009)).unwrap();
+}
+
+#[test]
 fn live_preview_end_reconciles_only_device_drops() {
     for (session, produced, sent, dropped) in [
         (2, 6, 1, 1),
@@ -335,7 +350,6 @@ fn live_preview_end_reconciles_only_device_drops() {
         (1, 7, 1, 1),
         (1, 6, 1, 2),
         (1, 107, 1, 2),
-        (1, 3005, 1, 3000),
         (1, u32::MAX, 1, u32::MAX),
     ] {
         let v = LivePreviewValidator::new();

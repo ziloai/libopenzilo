@@ -15,6 +15,23 @@ use std::{
     sync::Mutex,
 };
 const MAX_PAYLOAD: usize = 0x7a000 + 32;
+
+/// Built-in official OpenZilo production firmware signing public keys (SPKI PEM).
+///
+/// Used automatically when callers omit `trusted_public_key`.
+pub const OFFICIAL_FIRMWARE_PUBLIC_KEYS: &[&str] = &["-----BEGIN PUBLIC KEY-----\n\
+MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEeVBEk5+DbzTU0Q2uYVrDsHQ47fdU\n\
+Y30Te+RhhLDF7PXOXDem9y9l+mFQ8jBVB5F4Od67kT+r7ktOiVP3EGvLyA==\n\
+-----END PUBLIC KEY-----\n"];
+
+/// Return the built-in official PEM P-256 public keys used by default for OTA verification.
+#[uniffi::export]
+pub fn default_firmware_public_keys() -> Vec<String> {
+    OFFICIAL_FIRMWARE_PUBLIC_KEYS
+        .iter()
+        .map(|k| (*k).to_string())
+        .collect()
+}
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Payload {
@@ -52,10 +69,10 @@ pub struct FirmwareBundle {
 fn hex(d: &[u8]) -> String {
     d.iter().map(|b| format!("{b:02x}")).collect()
 }
-#[uniffi::export]
+#[uniffi::export(default(trusted_public_key = None))]
 pub fn inspect_firmware_bundle(
     bundle: Vec<u8>,
-    trusted_public_key: String,
+    trusted_public_key: Option<String>,
 ) -> Result<FirmwareBundle> {
     if bundle.is_empty() || bundle.len() > MAX_PAYLOAD + 32768 {
         return Err(invalid("Firmware bundle size exceeds limit"));
@@ -98,15 +115,26 @@ pub fn inspect_firmware_bundle(
             return Err(invalid("Duplicate firmware ZIP member"));
         }
     }
-    let key = VerifyingKey::from_public_key_pem(&trusted_public_key)
-        .map_err(|_| invalid("Expected a trusted P-256 public key"))?;
+    let keys: Vec<VerifyingKey> = match trusted_public_key {
+        Some(pem) => vec![VerifyingKey::from_public_key_pem(&pem)
+            .map_err(|_| invalid("Expected a trusted P-256 public key"))?],
+        None => OFFICIAL_FIRMWARE_PUBLIC_KEYS
+            .iter()
+            .map(|pem| {
+                VerifyingKey::from_public_key_pem(pem)
+                    .map_err(|_| invalid("Invalid built-in firmware public key"))
+            })
+            .collect::<Result<Vec<_>>>()?,
+    };
     let raw = &entries["manifest.json"];
     let sig = Signature::from_der(&entries["manifest.sig"])
         .map_err(|_| invalid("Firmware bundle signature verification failed"))?;
     let mut signed = b"OpenZilo firmware bundle v1\0".to_vec();
     signed.extend(raw);
-    key.verify(&signed, &sig)
-        .map_err(|_| invalid("Firmware bundle signature verification failed"))?;
+    let key = keys
+        .into_iter()
+        .find(|k| k.verify(&signed, &sig).is_ok())
+        .ok_or_else(|| invalid("Firmware bundle signature verification failed"))?;
     let m: Manifest = serde_json::from_slice(raw)
         .map_err(|_| invalid("Invalid firmware manifest JSON or fields"))?;
     let der = key
@@ -212,7 +240,7 @@ impl OtaTransfer {
     #[uniffi::constructor]
     pub fn new(
         bundle: Vec<u8>,
-        trusted_public_key: String,
+        trusted_public_key: Option<String>,
         before: DeviceInfo,
         board_target: String,
         allow_test: bool,
